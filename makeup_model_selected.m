@@ -36,9 +36,10 @@ try
 leftGap = adaptiveSideGap(left, options);
 rightGap = adaptiveSideGap(right, options);
 % Keep the central block at its original position, even at negative X.
-rightEdge = rightColumnEdge(right, centerPosition, rightGap);
+[leftEdge, leftReference] = referenceColumn(left, 'left', centerPosition, leftGap);
+[rightEdge, rightReference] = referenceColumn(right, 'right', centerPosition, rightGap);
 [movedLeft, intermediateLeft] = placeSide(left, 'left', ...
-    centerPosition, leftGap, []);
+    centerPosition, leftGap, leftEdge);
 [movedRight, intermediateRight] = placeSide(right, 'right', ...
     centerPosition, rightGap, rightEdge);
 connections = [left, right];
@@ -50,7 +51,9 @@ nonLBranches = enforceGotoBranchShape(system, connections, centerPosition, optio
 report = struct('Center', center, 'MovedLeft', movedLeft, ...
     'MovedRight', movedRight, ...
     'MovedIntermediate', intermediateLeft + intermediateRight, ...
-    'MovedGoto', movedGoto, 'StraightMainLines', straightCount, ...
+    'MovedGoto', movedGoto, 'LeftReference', leftReference, ...
+    'RightReference', rightReference, 'LeftColumnX', leftEdge, ...
+    'RightColumnX', rightEdge, 'StraightMainLines', straightCount, ...
     'NonStraightMainLines', routedCount, 'NonLShapeGotoBranches', nonLBranches);
 % Verify that no nonselected block or protected subsystem moved.
 for k = 1:numel(snapshot.Blocks)
@@ -322,28 +325,66 @@ end
 gap = ceil(gap);
 end
 
-function edge = rightColumnEdge(connections, centerPosition, gap)
-% Compute the shared edge from current widths, independent of the old layout.
+function [edge, reference] = referenceColumn(connections, side, centerPosition, gap)
+% Use the original X edge of the topmost connected Inport/Outport.
+% Expand the entire column outward only if any row needs more space.
+isLeft = strcmp(side, 'left');
+if isLeft
+    preferredType = 'Inport';
+    coordinate = 1;
+else
+    preferredType = 'Outport';
+    coordinate = 3;
+end
 widest = 0;
+reference = '';
+referenceY = inf;
+fallback = '';
+fallbackY = inf;
 for connection = connections
-    if ~isempty(connection.outerBlock) && isRightAligned(connection.outerBlock)
-        position = get_param(connection.outerBlock, 'Position');
-        widest = max(widest, position(3) - position(1));
+    blocks = {};
+    if ~isempty(connection.outerBlock)
+        blocks{end+1} = connection.outerBlock;
     end
-
-    for port = connection.branchGotoPorts
-        position = get_param(portBlock(port), 'Position');
-        widest = max(widest, position(3) - position(1));
+    if ~isLeft
+        for port = connection.branchGotoPorts
+            blocks{end+1} = portBlock(port);
+        end
+    end
+    for k = 1:numel(blocks)
+        block = blocks{k};
+        p = get_param(block, 'Position');
+        widest = max(widest, p(3) - p(1));
+        if p(2) < fallbackY
+            fallbackY = p(2);
+            fallback = block;
+        end
+        if strcmp(get_param(block, 'BlockType'), preferredType) && p(2) < referenceY
+            referenceY = p(2);
+            reference = block;
+        end
     end
 end
-edge = centerPosition(3) + gap + widest;
+if isempty(reference)
+    reference = fallback;
+end
+if isLeft
+    edge = centerPosition(1) - gap - widest;
+else
+    edge = centerPosition(3) + gap + widest;
+end
+if ~isempty(reference)
+    p = get_param(reference, 'Position');
+    if isLeft
+        edge = min(edge, p(coordinate));
+    else
+        edge = max(edge, p(coordinate));
+    end
+end
+edge = round(edge);
 end
 
-function result = isRightAligned(block)
-result = any(strcmp(get_param(block, 'BlockType'), {'Outport', 'Goto'}));
-end
-
-function [movedOuter, movedMiddle] = placeSide(connections, side, centerPosition, gap, rightEdge)
+function [movedOuter, movedMiddle] = placeSide(connections, side, centerPosition, ~, columnEdge)
 movedOuter = 0;
 movedMiddle = 0;
 connections = connections(~cellfun(@isempty, {connections.outerBlock}));
@@ -352,16 +393,9 @@ if isempty(connections)
 end
 
 isLeft = strcmp(side, 'left');
-if isLeft
-    widest = 0;
-    for connection = connections
-        position = get_param(connection.outerBlock, 'Position');
-        widest = max(widest, position(3) - position(1));
-    end
-    columnLeft = centerPosition(1) - gap - widest;
-else
-    columnLeft = centerPosition(3) + gap;
-end
+% Process rows from top to bottom; shared blocks keep their first row.
+[~, order] = sort([connections.centerY]);
+connections = connections(order);
 
 placed = {};
 for connection = connections
@@ -369,10 +403,10 @@ for connection = connections
         continue;
     end
     placed{end+1} = connection.outerBlock;
-    outerLeft = columnLeft;
-    if ~isLeft && isRightAligned(connection.outerBlock)
+    outerLeft = columnEdge;
+    if ~isLeft
         position = get_param(connection.outerBlock, 'Position');
-        outerLeft = rightEdge - (position(3) - position(1));
+        outerLeft = columnEdge - (position(3) - position(1));
     end
     moveBlockAtPort(connection.outerBlock, connection.outerPort, ...
         outerLeft, connection.centerY);
