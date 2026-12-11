@@ -4,7 +4,8 @@ function report = makeup_model_selected(varargin)
 %   Example: report = makeup_model_selected('MinimumSideGap', 200);
 
 parser = inputParser;
-parser.addParameter('MinimumSideGap', 200);
+parser.addParameter('MinimumSideGap', 200, @(x) isnumeric(x) && isscalar(x) && isfinite(x) && x >= 0);
+parser.addParameter('BlockClearance', 40, @(x) isnumeric(x) && isscalar(x) && isfinite(x) && x > 0);
 parser.addParameter('BranchGotoDrop', 70);
 parser.addParameter('BranchClearance', 18);
 parser.parse(varargin{:});
@@ -22,8 +23,9 @@ end
 center = findCenter(selectedBlocks);
 centerPosition = get_param(center, 'Position');
 centerPorts = get_param(center, 'PortHandles');
-left = scanConnections(centerPorts, 'Inport', 'left', selectedBlocks);
-right = scanConnections(centerPorts, 'Outport', 'right', selectedBlocks);
+neighbors = selectedBlocks(~strcmp(selectedBlocks, center));
+left = scanConnections(centerPorts, 'Inport', 'left', neighbors);
+right = scanConnections(centerPorts, 'Outport', 'right', neighbors);
 if isempty(left) && isempty(right)
     error('No selected connection to center.');
 end
@@ -31,13 +33,14 @@ end
 snapshot = capturePositions(system, allBlocks);
 try
 
-[leftGap, ~] = leftSideSpace(left, options);
+leftGap = adaptiveSideGap(left, options);
+rightGap = adaptiveSideGap(right, options);
 % Keep the central block at its original position, even at negative X.
-rightEdge = rightColumnEdge(right, centerPosition, options.MinimumSideGap);
+rightEdge = rightColumnEdge(right, centerPosition, rightGap);
 [movedLeft, intermediateLeft] = placeSide(left, 'left', ...
     centerPosition, leftGap, []);
 [movedRight, intermediateRight] = placeSide(right, 'right', ...
-    centerPosition, options.MinimumSideGap, rightEdge);
+    centerPosition, rightGap, rightEdge);
 connections = [left, right];
 movedGoto = placeBranchGotos(connections, centerPosition, options, rightEdge);
 routeConnections(connections);
@@ -194,6 +197,16 @@ for centerPort = reshape(flattenHandles(centerPorts.(portType)), 1, [])
             if any(strcmp(selectedBlocks, block)) && ~isGoto(block) && ~isProtected(block)
                 outerBlock = block;
                 outerPort = destination;
+                if isIntermediate(block)
+                    [downstreamBlock, downstreamPort, inputPort] = ...
+                        findDownstream(block, selectedBlocks);
+                    if ~isempty(downstreamBlock)
+                        middleBlock = block;
+                        middlePort = inputPort;
+                        outerBlock = downstreamBlock;
+                        outerPort = downstreamPort;
+                    end
+                end
                 break;
             end
         end
@@ -220,9 +233,12 @@ end
 end
 
 function result = isIntermediate(block)
-types = {'DataTypeConversion', 'UnitDelay', 'Delay', 'Memory', ...
-    'ZeroOrderHold', 'RateTransition', 'SignalConversion'};
-result = any(strcmp(get_param(block, 'BlockType'), types));
+% Any movable single-input/single-output signal block can be intermediate.
+type = get_param(block, 'BlockType');
+ports = get_param(block, 'PortHandles');
+result = ~isProtected(block) && ~any(strcmp(type, {'Inport','Outport','From','Goto'})) ...
+    && numel(flattenHandles(ports.Inport)) == 1 ...
+    && numel(flattenHandles(ports.Outport)) == 1;
 end
 
 function result = isGoto(block)
@@ -269,47 +285,41 @@ if numel(destinations) == 1
 end
 end
 
-function [gap, minimumCenterLeft] = leftSideSpace(connections, options)
-% Reserve space for the widest branch and for a rightward approach to it.
+function gap = adaptiveSideGap(connections, options)
+% MinimumSideGap is a lower bound, not a fixed column separation.
+% Include actual widths of intermediate blocks and space for signal routing.
 gap = options.MinimumSideGap;
-widestOuter = 0;
-fixedSourceLimit = 0;
-hasOuter = false;
+clearance = options.BlockClearance;
 for connection = connections
+    middleWidth = 0;
+    if ~isempty(connection.middleBlock)
+        p = get_param(connection.middleBlock, 'Position');
+        middleWidth = p(3) - p(1);
+        gap = max(gap, middleWidth + 2 * clearance);
+    end
     if ~isempty(connection.outerBlock)
-        position = get_param(connection.outerBlock, 'Position');
-        widestOuter = max(widestOuter, position(3) - position(1));
-        hasOuter = true;
+        p = get_param(connection.outerBlock, 'Position');
+        outerWidth = p(3) - p(1);
+        % Keep a usable routing corridor for long From/Goto labels.
+        if any(strcmp(get_param(connection.outerBlock, 'BlockType'), {'From','Goto'}))
+            gap = max(gap, ceil(outerWidth / 2) + clearance);
+        end
     end
-
-    if isempty(connection.branchGotoPorts)
-        continue;
-    end
-    line = rootLine(scalarHandle(connection.centerPort, 'Line'));
-    source = portBlock(scalarHandle(line, 'SrcPortHandle'));
     for port = connection.branchGotoPorts
-        position = get_param(portBlock(port), 'Position');
-        requiredGap = position(3) - position(1) + 5 * options.BranchClearance;
-        if isempty(connection.outerBlock)
-            sourcePosition = get_param(source, 'Position');
-            fixedSourceLimit = max(fixedSourceLimit, sourcePosition(3) + requiredGap);
-        else
-            if ~isempty(connection.middleBlock)
-                % The immediate source is the intermediate block, halfway
-                % from the outer block to the center.
-                middlePosition = get_param(connection.middleBlock, 'Position');
-                requiredGap = 2 * requiredGap + middlePosition(3) - middlePosition(1);
+        p = get_param(portBlock(port), 'Position');
+        branchWidth = p(3) - p(1);
+        branchGap = branchWidth + max(5 * options.BranchClearance, 2 * clearance);
+        if strcmp(connection.side, 'left')
+            if middleWidth > 0
+                branchGap = 2 * branchGap + middleWidth;
             end
-            gap = max(gap, requiredGap);
+            gap = max(gap, branchGap);
+        else
+            gap = max(gap, middleWidth + branchGap + clearance);
         end
     end
 end
-
-minimumCenterLeft = fixedSourceLimit;
-if hasOuter
-    canvasMargin = 20;
-    minimumCenterLeft = max(minimumCenterLeft, canvasMargin + widestOuter + gap);
-end
+gap = ceil(gap);
 end
 
 function edge = rightColumnEdge(connections, centerPosition, gap)
